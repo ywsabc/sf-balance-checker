@@ -6,7 +6,7 @@
 通过 Cookie 抓取 cloud.siliconflow.cn 网页余额，写入飞书多维表格。
 
 环境变量:
-  SF_COOKIE                     硅基流动登录 Cookie
+  CF_COOKIE                     硅基流动登录 Cookie
   FEISHU_APP_ID                 飞书自建应用 App ID
   FEISHU_APP_SECRET             飞书自建应用 App Secret
   FEISHU_BITABLE_APP_TOKEN      飞书多维表格 Token
@@ -26,7 +26,7 @@ from feishu_push import load_config, write_to_bitable
 
 # ── 常量 ──
 SILICONFLOW_URL = "https://cloud.siliconflow.cn/"
-HISTORY_FILE = "sf_balance_history.json"
+HISTORY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sf_balance_history.json")
 HISTORY_MAX_DAYS = 90
 CST = timezone(timedelta(hours=8))
 USER_AGENT = (
@@ -39,9 +39,9 @@ USER_AGENT = (
 # ── Cookie 获取 ──
 def get_cookie():
     """从环境变量获取 Cookie，兼容完整头格式和裸格式"""
-    raw = os.environ.get("SF_COOKIE", "").strip()
+    raw = os.environ.get("CF_COOKIE", "").strip()
     if not raw:
-        print("ERROR: SF_COOKIE 环境变量未设置")
+        print("ERROR: CF_COOKIE 环境变量未设置")
         sys.exit(1)
     # 如果以 "Cookie:" 开头则去掉前缀
     if raw.lower().startswith("cookie:"):
@@ -68,6 +68,7 @@ def fetch_page(cookie, timeout=15):
             if attempt < 2:
                 time.sleep(2)
     print("ERROR: 网页请求失败，请检查网络和 Cookie 是否有效")
+    print("  提示: Cookie 可能已过期，请重新运行 get_cookies.py 获取新 Cookie")
     sys.exit(1)
 
 
@@ -162,6 +163,8 @@ def update_history(balance_data):
 
 
 def get_yesterday_balance(history, today):
+    if today not in history:
+        return None
     keys = sorted(history.keys())
     idx = keys.index(today)
     if idx > 0:

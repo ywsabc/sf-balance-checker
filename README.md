@@ -14,7 +14,7 @@
 
 | 变量名 | 必填 | 说明 |
 |--------|:----:|------|
-| `SF_COOKIE` | 是 | 硅基流动登录 Cookie |
+| `CF_COOKIE` | 是 | 硅基流动登录 Cookie |
 | `FEISHU_APP_ID` | 是 | 飞书自建应用 App ID |
 | `FEISHU_APP_SECRET` | 是 | 飞书自建应用 App Secret |
 | `FEISHU_BITABLE_APP_TOKEN` | 是 | 飞书多维表格 Token |
