@@ -45,14 +45,14 @@ class BalanceParsingTests(unittest.TestCase):
                 {
                     "data": {
                         "financialInfo": {
-                            "balance": "6669881680000",
+                            "balance": "1234567890000",
                             "remainingCreditLine": "0",
                         }
                     }
                 }
             ),
             {
-                "balance": 6.6698,
+                "balance": 1.2345,
                 "remainingCreditLine": 0.0,
             },
         )
@@ -89,7 +89,7 @@ class BalanceParsingTests(unittest.TestCase):
             )
 
     def test_rejects_negative_or_non_finite_values(self):
-        for value in ("-1", "nan", "inf", "6.6698"):
+        for value in ("-1", "nan", "inf", "1.2345"):
             with self.subTest(value=value):
                 with self.assertRaises(ValueError):
                     parse_financial_info(
@@ -154,7 +154,7 @@ class CookieTests(unittest.TestCase):
         data_resp.json.return_value = {
             "data": {
                         "financialInfo": {
-                            "balance": "6669881680000",
+                            "balance": "1234567890000",
                             "remainingCreditLine": "0",
                 }
             }
@@ -165,7 +165,7 @@ class CookieTests(unittest.TestCase):
 
         self.assertEqual(
             fetch_web_balance(jar),
-            {"balance": 6.6698, "remainingCreditLine": 0.0},
+            {"balance": 1.2345, "remainingCreditLine": 0.0},
         )
         session.cookies.update.assert_called_once_with(jar)
         self.assertEqual(session.get.call_count, 2)
