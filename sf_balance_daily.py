@@ -14,6 +14,7 @@
 """
 
 import json
+import math
 import os
 import re
 import sys
@@ -26,7 +27,11 @@ import requests
 from feishu_push import load_config, write_to_bitable
 
 # ── 常量 ──
-SILICONFLOW_URL = "https://cloud.siliconflow.cn/"
+SILICONFLOW_PAGE_URL = "https://cloud.siliconflow.cn/me/expensebill"
+SILICONFLOW_FINANCIAL_URL = (
+    "https://cloud.siliconflow.cn/"
+    "walletd-server/api/v1/subject/profile/peek"
+)
 HISTORY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sf_balance_history.json")
 HISTORY_MAX_DAYS = 90
 CST = timezone(timedelta(hours=8))
@@ -100,88 +105,111 @@ def _parse_cookie_jar(raw):
     return jar
 
 
-# ── 网页抓取 ──
-def fetch_page(cookie, timeout=15):
-    """带 Cookie 请求硅基流动首页"""
-    headers = {
+# ── 网页余额抓取 ──
+def fetch_web_balance(cookie, timeout=15):
+    """通过余额充值页使用的内部请求读取网页展示的真实余额。"""
+    page_headers = {
         "User-Agent": USER_AGENT,
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
     }
     for attempt in range(3):
         try:
-            resp = requests.get(
-                SILICONFLOW_URL,
-                headers=headers,
-                cookies=cookie,
+            session = requests.Session()
+            session.cookies.update(cookie)
+
+            page_resp = session.get(
+                SILICONFLOW_PAGE_URL,
+                headers=page_headers,
                 timeout=timeout,
             )
-            resp.raise_for_status()
-            final_host = (urlparse(resp.url).hostname or "").lower()
+            page_resp.raise_for_status()
+            final_host = (urlparse(page_resp.url).hostname or "").lower()
             if final_host != "cloud.siliconflow.cn":
                 print("ERROR: Cookie 已失效或未登录，网页被重定向到登录站点")
                 sys.exit(1)
-            return resp.text
-        except requests.RequestException as e:
+
+            subject_id = extract_subject_id(page_resp.text)
+
+            data_resp = session.get(
+                SILICONFLOW_FINANCIAL_URL,
+                headers={
+                    "User-Agent": USER_AGENT,
+                    "Accept": "application/json, text/plain, */*",
+                    "Content-Type": "application/json",
+                    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+                    "Referer": SILICONFLOW_PAGE_URL,
+                    "X-Subject-Id": subject_id,
+                },
+                timeout=timeout,
+            )
+            data_resp.raise_for_status()
+            return parse_financial_info(data_resp.json())
+        except (requests.RequestException, json.JSONDecodeError, ValueError) as e:
             print(f"  请求失败 (第 {attempt + 1}/3 次): {e}")
             if attempt < 2:
                 time.sleep(2)
-    print("ERROR: 网页请求失败，请检查网络和 Cookie 是否有效")
+    print("ERROR: 余额网页数据请求失败，请检查网络和 Cookie 是否有效")
     print("  提示: Cookie 可能已过期，请在浏览器重新登录并获取 Cookie")
     sys.exit(1)
 
 
 # ── 余额解析 ──
-def parse_balance(html):
-    """
-    从 HTML 中提取余额数据。
-    三层兜底策略：
-      1. 正则提取 subjectInfo JSON
-      2. 正则提取 SSR 状态数据
-      3. 直接搜索 totalBalance / chargeBalance 字段
-    """
-    # 第一层：subjectInfo
-    m = re.search(r"subjectInfo\s*=\s*(\{.*?\});", html, re.DOTALL)
-    if m:
-        try:
-            data = json.loads(m.group(1))
-            if isinstance(data, dict) and "totalBalance" in data:
-                total = float(data["totalBalance"])
-                charge = float(data.get("chargeBalance", 0))
-                gift = float(data.get("balance", 0))
-                return {
-                    "totalBalance": total,
-                    "chargeBalance": charge,
-                    "giftBalance": gift,
-                }
-        except (json.JSONDecodeError, TypeError, ValueError) as e:
-            print(f"  subjectInfo 解析失败: {e}")
-
-    # 第二层：独立字段搜索（兜底）
-    total = _extract_float(html, r'"totalBalance"\s*:\s*"?([0-9.]+)"?')
-    charge = _extract_float(html, r'"chargeBalance"\s*:\s*"?([0-9.]+)"?')
-    gift = _extract_float(html, r'"(?:balance|giftBalance)"\s*:\s*"?([0-9.]+)"?')
-
-    if total is not None:
-        return {
-            "totalBalance": total,
-            "chargeBalance": charge if charge is not None else 0.0,
-            "giftBalance": gift if gift is not None else 0.0,
-        }
-
-    print("ERROR: 无法从页面解析余额数据")
-    print(f"  页面大小: {len(html)} 字符（内容已脱敏，不输出 HTML）")
-    sys.exit(1)
+def extract_subject_id(html):
+    """从已登录余额页中提取当前账户的 subjectId。"""
+    patterns = (
+        r'"subjectId"\s*:\s*"([A-Za-z0-9_-]+)"',
+        r'\\"subjectId\\"\s*:\s*\\"([A-Za-z0-9_-]+)\\"',
+        r'prefill_subject_id=([A-Za-z0-9_-]+)',
+    )
+    for pattern in patterns:
+        match = re.search(pattern, html)
+        if match:
+            return match.group(1)
+    raise ValueError("余额页中未找到当前账户 subjectId")
 
 
-def _extract_float(html, pattern):
-    m = re.search(pattern, html)
-    if m:
-        try:
-            return float(m.group(1))
-        except ValueError:
-            pass
-    return None
+def parse_financial_info(payload):
+    """只解析余额页实际使用的 data.financialInfo 字段。"""
+    if not isinstance(payload, dict):
+        raise ValueError("网页余额响应不是 JSON 对象")
+
+    data = payload.get("data")
+    financial = data.get("financialInfo") if isinstance(data, dict) else None
+    if not isinstance(financial, dict) or "balance" not in financial:
+        raise ValueError("网页余额响应缺少 data.financialInfo.balance")
+
+    balance = _server_amount_to_display(financial["balance"])
+    remaining_credit_line = _server_amount_to_display(
+        financial.get("remainingCreditLine") or 0
+    )
+    values = (balance, remaining_credit_line)
+    if not all(math.isfinite(value) and value >= 0 for value in values):
+        raise ValueError("余额和剩余可透支额度必须是非负有限数")
+    return {
+        "balance": balance,
+        "remainingCreditLine": remaining_credit_line,
+    }
+
+
+def _server_amount_to_display(raw_amount, decimal_places=4):
+    """复刻网页金额格式：后 12 位为小数，显示时截取 4 位。"""
+    if isinstance(raw_amount, bool):
+        raise ValueError("网页余额最小单位格式无效")
+    text = str(raw_amount)
+    if not re.fullmatch(r"-?\d+", text):
+        raise ValueError("网页余额最小单位格式无效")
+
+    negative = text.startswith("-")
+    if negative:
+        raise ValueError("网页余额最小单位不能为负数")
+    digits = text[1:] if negative else text
+    padded = digits.zfill(13)
+    whole = (padded[:-12] or "0").lstrip("0") or "0"
+    fraction = padded[-12:][:decimal_places].ljust(decimal_places, "0")
+    display = f"{whole}.{fraction}" if decimal_places else whole
+    value = float(display)
+    return value
 
 
 # ── 历史记录 ──
@@ -204,9 +232,8 @@ def update_history(balance_data):
     history = load_history()
     today = datetime.now(CST).date().isoformat()
     history[today] = {
-        "totalBalance": balance_data["totalBalance"],
-        "chargeBalance": balance_data["chargeBalance"],
-        "giftBalance": balance_data["giftBalance"],
+        "balance": balance_data["balance"],
+        "remainingCreditLine": balance_data["remainingCreditLine"],
         "fetchedAt": datetime.now(CST).isoformat(),
     }
     # 清理超过 90 天的旧数据
@@ -223,7 +250,8 @@ def get_yesterday_balance(history, today):
     record = history.get(yesterday)
     if record is None:
         return None
-    return record.get("totalBalance")
+    # 兼容旧版历史文件。
+    return record.get("balance", record.get("totalBalance"))
 
 
 def date_to_feishu_timestamp_ms(value):
@@ -256,19 +284,16 @@ def main():
         print(f"ERROR: 飞书配置不完整，缺失: {', '.join(missing)}")
         sys.exit(1)
 
-    # 2. 抓取网页
+    # 2. 验证网页登录并读取余额页数据
     print()
-    print("[2/5] 抓取硅基流动网页...")
-    html = fetch_page(cookie)
-    print(f"  页面大小: {len(html)} 字符")
+    print("[2/5] 验证登录并读取余额充值页...")
+    balance = fetch_web_balance(cookie)
 
-    # 3. 解析余额
+    # 3. 输出网页展示的真实余额
     print()
-    print("[3/5] 解析余额...")
-    balance = parse_balance(html)
-    print(f"  总余额: {balance['totalBalance']:.2f}")
-    print(f"  充值余额: {balance['chargeBalance']:.2f}")
-    print(f"  赠送余额: {balance['giftBalance']:.2f}")
+    print("[3/5] 网页余额...")
+    print(f"  余额: {balance['balance']:.4f}")
+    print(f"  剩余可透支额度: {balance['remainingCreditLine']:.4f}")
 
     if check_web_only:
         print()
@@ -281,9 +306,9 @@ def main():
     history, today_str = update_history(balance)
     yesterday_bal = get_yesterday_balance(history, today_str)
     if yesterday_bal is not None:
-        diff = balance["totalBalance"] - yesterday_bal
-        print(f"  昨日余额: {yesterday_bal:.2f}")
-        print(f"  日变化: {'+' if diff >= 0 else ''}{diff:.2f}")
+        diff = balance["balance"] - yesterday_bal
+        print(f"  昨日余额: {yesterday_bal:.4f}")
+        print(f"  日变化: {'+' if diff >= 0 else ''}{diff:.4f}")
     print(f"  历史记录已保存 ({len(history)} 天)")
 
     # 5. 推送飞书
@@ -292,9 +317,8 @@ def main():
     now_cst = datetime.now(CST)
     fields = {
         "日期": date_to_feishu_timestamp_ms(today_str),
-        "总余额(¥)": balance["totalBalance"],
-        "充值余额(¥)": balance["chargeBalance"],
-        "赠送余额(¥)": balance["giftBalance"],
+        "余额(¥)": balance["balance"],
+        "剩余可透支额度(¥)": balance["remainingCreditLine"],
         "状态": "normal",
         "抓取时间": now_cst.isoformat(),
     }

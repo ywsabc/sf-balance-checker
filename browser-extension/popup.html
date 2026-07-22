@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>同步 SiliconFlow Cookie</title>
+    <link rel="stylesheet" href="popup.css">
+  </head>
+  <body>
+    <main>
+      <h1>同步到青龙</h1>
+      <p class="hint">使用当前浏览器的 SiliconFlow 登录状态，只更新 <code>CF_COOKIE</code>。</p>
+
+      <label>
+        青龙地址
+        <input id="ql-url" type="url" placeholder="http://qinglong.local:5700" autocomplete="url" spellcheck="false">
+      </label>
+      <label>
+        Client ID
+        <input id="client-id" autocomplete="off" spellcheck="false">
+      </label>
+      <label>
+        Client Secret
+        <input id="client-secret" type="password" autocomplete="off" spellcheck="false">
+      </label>
+
+      <button id="sync" type="button">获取 Cookie 并同步</button>
+      <p id="status" role="status" aria-live="polite"></p>
+      <a href="https://cloud.siliconflow.cn/" target="_blank" rel="noreferrer">打开 SiliconFlow 控制台</a>
+    </main>
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>
