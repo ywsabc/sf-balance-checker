@@ -8,6 +8,7 @@ config.json
 
 # 运行时数据
 *.history.json
+*_history.json
 __pycache__/
 *.pyc
 
