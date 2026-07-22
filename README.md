@@ -1,112 +1,522 @@
-# 硅基流动余额日报
+# 硅基流动真实余额检查：青龙小白教程
 
-通过网页 Cookie 抓取硅基流动账户余额，每天定时写入飞书多维表格。
+这个项目只做两件事：
 
-## 功能
+1. 浏览器扩展负责把你已经登录的 SiliconFlow Cookie 同步到青龙。
+2. 青龙脚本每天读取余额充值页，抓取网页上真正显示的余额。
 
-- Cookie 认证访问余额充值页 `/me/expensebill`
-- 读取该网页实际使用的 `data.financialInfo.balance`，不调用已下线的公开余额 API
-- 同时记录页面显示的“剩余可透支额度”，不再把旧 `totalBalance` 统计值误当余额
-- 本地历史记录（最多 90 天，同一天幂等覆盖）
-- 飞书多维表格自动写入（同一天存在记录时更新，避免重复）
-- 青龙定时任务兼容（零浏览器依赖）
+它不使用已经下线的公开余额 API，也不会再把旧的 `totalBalance` 统计值当成余额。
 
-## 环境变量
+如果网页显示：
 
-| 变量名 | 必填 | 说明 |
-|--------|:----:|------|
-| `CF_COOKIE` | 是 | 硅基流动登录 Cookie，支持普通请求头或 Netscape `cookies.txt` 内容 |
-| `FEISHU_APP_ID` | 是 | 飞书自建应用 App ID |
-| `FEISHU_APP_SECRET` | 是 | 飞书自建应用 App Secret |
-| `FEISHU_BITABLE_APP_TOKEN` | 是 | 飞书多维表格 Token |
-| `FEISHU_BITABLE_TABLE_ID` | 是 | 飞书多维表格 ID |
+```text
+余额 ¥1.2345（剩余可透支额度 ¥0.0000）
+```
 
-## 青龙部署
+那么青龙日志也应该显示：
 
-1. 在青龙「依赖管理」的 Python3 依赖中确认已安装 `requests`
-2. 将项目根目录的两个 `.py` 文件上传至青龙 `/ql/data/scripts/`
-3. 在面板「环境变量」中添加上述 5 个变量
-4. 创建定时任务：`task sf_balance_daily.py`
-5. 定时规则：`0 9 * * *`（每天早上 9 点）
+```text
+余额: 1.2345
+剩余可透支额度: 0.0000
+```
 
-`CF_COOKIE` 推荐直接粘贴 Cookie 获取工具生成的 Netscape `cookies.txt`
-完整内容；也可以填写浏览器请求头中的 `name=value; name2=value2`。为兼容旧部署，
-脚本在未设置 `CF_COOKIE` 时也会读取 `COOKIE_STR`。Cookie 过期后需要重新登录获取。
+## 先看懂：哪个程序负责什么
 
-首次部署后可在青龙中执行下面的命令，只验证 Cookie、网页抓取和余额解析，
-不会写入历史记录或飞书：
+很多人容易把浏览器扩展和青龙脚本搞混，记住下面这句话就行：
+
+- 浏览器扩展只负责“拿 Cookie，送到青龙”。
+- 青龙脚本才负责“定时查余额”。
+
+扩展同步完成后可以关闭浏览器，青龙会按定时任务继续运行。Cookie 失效后，再打开浏览器扩展同步一次即可。
+
+## 开始前需要准备什么
+
+你需要准备：
+
+- 一台已经安装并运行青龙的设备。
+- 一台能打开青龙网页的电脑。
+- Edge 或 Chrome 浏览器。
+- 已经能正常登录的 [SiliconFlow 控制台](https://cloud.siliconflow.cn/)。
+
+本项目已在青龙 v2.21 上验证。
+
+只检查余额时不需要配置飞书。飞书是可选功能，放在教程后面。
+
+---
+
+## 第一步：下载浏览器扩展
+
+打开下面的发布页面：
+
+- [GitHub Release v1.1.0](https://github.com/ywsabc/sf-balance-checker/releases/tag/v1.1.0)
+- [直接下载扩展 ZIP](https://github.com/ywsabc/sf-balance-checker/releases/download/v1.1.0/sf-ql-cookie-sync-extension-1.1.0.zip)
+
+下载的文件名是：
+
+```text
+sf-ql-cookie-sync-extension-1.1.0.zip
+```
+
+下载后先解压。解压出来的文件夹里应该能看到：
+
+```text
+manifest.json
+popup.html
+popup.js
+popup.css
+core.js
+```
+
+注意：浏览器加载的是“解压后的文件夹”，不是 ZIP 压缩包。
+
+安装包 SHA256：
+
+```text
+41C727D6C985032CE190F87E6357C22CE3226ADF144C9CB1AB6CD783014EA5D6
+```
+
+## 第二步：把扩展安装到 Edge 或 Chrome
+
+### Edge
+
+1. 在地址栏输入 `edge://extensions` 并回车。
+2. 打开页面左侧或右上角的“开发人员模式”。
+3. 点击“加载解压缩的扩展”。
+4. 选择刚才解压出来、里面有 `manifest.json` 的文件夹。
+
+### Chrome
+
+1. 在地址栏输入 `chrome://extensions` 并回车。
+2. 打开右上角的“开发者模式”。
+3. 点击“加载已解压的扩展程序”。
+4. 选择刚才解压出来、里面有 `manifest.json` 的文件夹。
+
+安装成功后，浏览器扩展列表里会出现：
+
+```text
+SiliconFlow Cookie 同步到青龙
+```
+
+建议点浏览器右上角的“扩展”图标，把它固定到工具栏，之后会更好找。
+
+## 第三步：在青龙创建一个 OpenAPI 应用
+
+扩展需要通过青龙 OpenAPI 写入一个环境变量。不要给它管理员权限，只给环境变量权限即可。
+
+操作位置：
+
+```text
+青龙面板 → 系统设置 → 应用设置
+```
+
+具体操作：
+
+1. 点击“创建应用”或“添加应用”。
+2. 应用名称可以填写 `SiliconFlow Cookie 同步`。
+3. 权限只选择 `envs`，也就是环境变量权限。
+4. 保存后，青龙会显示 `Client ID` 和 `Client Secret`。
+5. 把这两个值临时复制到安全的位置，下一步要填进扩展。
+
+注意：
+
+- `Client Secret` 相当于密码，不要截图发给别人。
+- 不要把它写进脚本、README、定时任务命令或公开聊天记录。
+- 扩展不会把 Client Secret 写入 GitHub。
+
+## 第四步：用扩展把 SiliconFlow Cookie 同步到青龙
+
+先在普通浏览器标签页打开：
+
+[https://cloud.siliconflow.cn/me/expensebill](https://cloud.siliconflow.cn/me/expensebill)
+
+确认两件事：
+
+1. 你已经登录，不是登录页面。
+2. 页面能看到“余额”卡片和具体金额。
+
+然后点击浏览器工具栏中的 `SiliconFlow Cookie 同步到青龙` 扩展。
+
+扩展里填写：
+
+| 输入框 | 填什么 |
+|---|---|
+| 青龙地址 | 你平时打开青龙面板使用的完整地址 |
+| Client ID | 第三步创建应用后得到的 Client ID |
+| Client Secret | 第三步创建应用后得到的 Client Secret |
+
+青龙地址示例：
+
+```text
+http://qinglong.local:5700
+```
+
+如果你使用局域网 IP，就填写类似：
+
+```text
+http://192.168.x.x:5700
+```
+
+请替换成你自己的真实地址。不要照抄示例中的 `x`。
+
+填写完成后：
+
+1. 点击“获取 Cookie 并同步”。
+2. 浏览器可能询问是否允许扩展访问这个青龙地址，选择允许。
+3. 等待提示：`成功：CF_COOKIE 已创建并验证` 或 `已更新并验证`。
+
+然后去青龙检查：
+
+```text
+青龙面板 → 环境变量
+```
+
+应该能看到名为 `CF_COOKIE` 的环境变量，而且状态是启用。
+
+扩展只负责同步 Cookie，不负责查余额。看到 `CF_COOKIE` 以后，还要继续拉取青龙脚本。
+
+## 第五步：在青龙安装 Python 依赖
+
+操作位置：
+
+```text
+青龙面板 → 依赖管理
+```
+
+具体操作：
+
+1. 点击“创建依赖”。
+2. 依赖类型选择 `Python3`。
+3. 名称填写 `requests`。
+4. 保存并等待安装完成。
+
+看到安装成功即可。青龙查余额不需要安装 Playwright，也不需要在青龙里启动浏览器。
+
+## 第六步：让青龙拉取 GitHub 仓库
+
+推荐使用青龙的“订阅管理”，以后更新脚本只要运行订阅，不用重新上传文件。
+
+操作位置：
+
+```text
+青龙面板 → 订阅管理 → 创建订阅
+```
+
+最简单的方法，是把下面整条命令复制到创建订阅窗口的“名称”输入框。新版青龙会自动识别并填写其他字段：
 
 ```bash
+ql repo https://github.com/ywsabc/sf-balance-checker.git "sf_balance_daily" "" "feishu_push" "" "py"
+```
+
+如果你的青龙没有自动填写，就手动填：
+
+| 青龙订阅字段 | 填写内容 |
+|---|---|
+| 名称 | `硅基流动余额脚本` |
+| 类型 | 公开仓库 |
+| 仓库地址 | `https://github.com/ywsabc/sf-balance-checker.git` |
+| 分支 | 留空 |
+| 白名单 | `sf_balance_daily` |
+| 黑名单 | 留空 |
+| 依赖文件 | `feishu_push` |
+| 文件后缀 | `py` |
+
+订阅定时规则可以填写：
+
+```text
+0 7 * * *
+```
+
+意思是每天早上 7 点检查一次仓库更新。
+
+保存订阅后，点击订阅右边的“运行”。日志显示拉取完成才算成功。
+
+拉取后的脚本目录通常是：
+
+```text
+ywsabc_sf-balance-checker
+```
+
+里面应该有：
+
+```text
+sf_balance_daily.py
+feishu_push.py
+```
+
+如果青龙有终端，也可以直接在终端执行同一条 `ql repo` 命令。
+
+## 第七步：创建余额检查定时任务
+
+操作位置：
+
+```text
+青龙面板 → 定时任务 → 创建任务
+```
+
+填写：
+
+| 项目 | 填写内容 |
+|---|---|
+| 名称 | `硅基流动余额网页检查` |
+| 命令/脚本 | `task ywsabc_sf-balance-checker/sf_balance_daily.py --check-web` |
+| 定时规则 | `0 8 * * *` |
+
+`0 8 * * *` 的意思是每天早上 8 点执行。
+
+保存后，点击这个任务右边的“运行”，再点击确认。
+
+为什么命令前面必须使用 `task`？
+
+因为 `task` 会帮脚本加载青龙环境变量。直接写 `python3 ...` 时，有些青龙版本读不到 `CF_COOKIE`，日志就会提示环境变量未设置。
+
+## 第八步：看日志，确认是否成功
+
+任务运行结束后，点击右边的“日志”。
+
+成功日志应该包含：
+
+```text
+[1/5] 读取环境变量...
+Cookie: ***已配置***
+
+[2/5] 验证登录并读取余额充值页...
+
+[3/5] 网页余额...
+余额: 1.2345
+剩余可透支额度: 0.0000
+
+网页余额抓取检查通过；未写入历史记录和飞书
+```
+
+金额以你自己网页上的实际数值为准。只要青龙日志和余额充值页一致，就说明配置成功。
+
+`--check-web` 是安全检查模式：
+
+- 会检查 Cookie。
+- 会读取网页真实余额。
+- 会把余额显示在青龙日志里。
+- 不会写历史文件。
+- 不会连接飞书。
+
+如果你只想每天在青龙日志里看余额，定时任务可以一直保留 `--check-web`。
+
+## 以前手动上传过旧脚本怎么办
+
+如果你以前把脚本直接上传到了青龙根目录，旧任务可能是：
+
+```text
 task sf_balance_daily.py --check-web
 ```
 
-## 浏览器扩展：从现有登录状态同步（推荐）
+使用订阅拉库以后，要把任务命令改成：
 
-如果自动打开的独立登录窗口无法显示微信二维码，可使用 `browser-extension`。扩展直接读取
-当前 Edge/Chrome 中已经登录的 SiliconFlow 会话，再通过青龙 OpenAPI 创建或更新
-`CF_COOKIE`；它不会获取余额、执行定时任务或调用飞书。
-
-1. 打开 Edge 的 `edge://extensions`（Chrome 使用 `chrome://extensions`），开启“开发人员模式”。
-2. 选择“加载解压缩的扩展”，加载仓库中的 `browser-extension` 文件夹。
-3. 保持 SiliconFlow 控制台处于登录状态，点击工具栏中的扩展。
-4. 输入青龙地址、OpenAPI Client ID 和 Client Secret，点击“获取 Cookie 并同步”。
-
-扩展只在本地保存 Client ID；Client Secret 仅保存在当前浏览器会话内，关闭浏览器后清除。
-扩展固定权限仅覆盖 SiliconFlow 域名；同步时会单独申请访问你填写的青龙地址，不会预置
-任何个人网络地址。
-
-## 独立登录助手
-
-仓库内的 `sf_ql_sync.py` 是独立的桌面端凭据同步工具，不替代青龙任务。它只负责：
-
-1. 打开 Chrome、Edge 或 Playwright Chromium，让你登录硅基流动；
-2. 获取浏览器登录凭据（Cookie）；
-3. 获取青龙 OpenAPI Token，创建或更新青龙环境变量 `CF_COOKIE`。
-
-余额抓取、历史记录和飞书写入仍由青龙里的 `sf_balance_daily.py` 定时完成。
-同步工具不会读取余额或调用飞书，Cookie 只保存在内存中，不会写入本地文件。
-
-1. 在青龙「系统设置 → 应用设置」创建应用，只授予 `envs` 权限，保存
-   `Client ID` 和 `Client Secret`。
-2. 在运行应用的电脑安装依赖：
-
-   ```bash
-   python -m pip install -r requirements-sync.txt
-   ```
-
-3. Windows 可双击 `run_cookie_sync.bat`，其他系统运行：
-
-   ```bash
-   python sf_ql_sync.py
-   ```
-
-运行时输入青龙地址，也可以通过 `--ql-url` 或 `QL_URL` 提供。仓库不包含任何预设的
-个人网络地址或 OpenAPI 凭据。
-
-应用会提示输入 Client ID 和 Client Secret。Secret 输入时不会回显，
-也不会保存。也可以通过 `QL_URL`、`QL_CLIENT_ID`、`QL_CLIENT_SECRET` 环境变量提供。
-
-仅测试浏览器登录和凭据获取、不写入青龙：
-
-```bash
-python sf_ql_sync.py --dry-run
+```text
+task ywsabc_sf-balance-checker/sf_balance_daily.py --check-web
 ```
 
-如果青龙使用自签名 HTTPS 证书，可临时添加 `--insecure`；公网面板应使用有效的
-HTTPS 证书，并限制 OpenAPI 应用仅拥有 `envs` 权限。
+否则青龙可能继续运行根目录里的旧版本。
 
-## 飞书多维表格字段
+## Cookie 过期以后怎么更新
 
-| 列名 | 类型 | 说明 |
-|------|------|------|
-| 日期 | 日期 | 脚本以东八区当天零点的毫秒时间戳写入 |
-| 余额(¥) | 数字 | 余额充值页展示的真实余额 |
-| 剩余可透支额度(¥) | 数字 | 余额右侧展示的剩余可透支额度 |
-| 状态 | 文本 | 抓取和解析成功时写入 normal；失败时不写入记录 |
-| 抓取时间 | 文本 | ISO 8601 |
+不用重新拉库，也不用修改定时任务。
+
+只需要：
+
+1. 在 Edge 或 Chrome 中重新登录 SiliconFlow。
+2. 打开余额充值页，确认能看到余额。
+3. 点击浏览器扩展。
+4. 再点一次“获取 Cookie 并同步”。
+5. 青龙里的 `CF_COOKIE` 会被更新并保持启用。
+6. 回到青龙重新运行余额检查任务。
+
+## GitHub 脚本更新以后怎么升级
+
+进入：
+
+```text
+青龙面板 → 订阅管理
+```
+
+找到 `硅基流动余额脚本`，点击“运行”。拉取完成后，再运行余额检查任务即可。
+
+如果使用青龙终端，也可以重新执行：
+
+```bash
+ql repo https://github.com/ywsabc/sf-balance-checker.git "sf_balance_daily" "" "feishu_push" "" "py"
+```
+
+## 浏览器扩展更新以后怎么升级
+
+1. 从 [GitHub Releases](https://github.com/ywsabc/sf-balance-checker/releases) 下载新版本 ZIP。
+2. 解压并替换电脑上的旧扩展文件夹。
+3. 打开 `edge://extensions` 或 `chrome://extensions`。
+4. 找到扩展，点击“重新加载”。
+
+## 可选：写入飞书多维表格
+
+这部分不是查余额的必需步骤。先确保 `--check-web` 已经成功，再配置飞书。
+
+### 飞书表格需要有哪些列
+
+创建一个飞书多维表格，添加下面这些列，名字要完全一样：
+
+| 列名 | 类型 | 用途 |
+|---|---|---|
+| 日期 | 日期 | 当天日期 |
+| 余额(¥) | 数字 | 网页真实余额 |
+| 剩余可透支额度(¥) | 数字 | 网页显示的剩余可透支额度 |
+| 状态 | 文本 | 成功时写入 `normal` |
+| 抓取时间 | 文本 | 完整抓取时间 |
+
+### 青龙需要添加哪些飞书环境变量
+
+进入：
+
+```text
+青龙面板 → 环境变量 → 创建变量
+```
+
+添加：
+
+| 变量名 | 从哪里获得 |
+|---|---|
+| `FEISHU_APP_ID` | 飞书开放平台应用的 App ID |
+| `FEISHU_APP_SECRET` | 飞书开放平台应用的 App Secret |
+| `FEISHU_BITABLE_APP_TOKEN` | 多维表格的 App Token |
+| `FEISHU_BITABLE_TABLE_ID` | 多维表格的数据表 ID |
+
+飞书应用需要拥有多维表格读写权限，并且目标多维表格要允许这个应用访问。
+
+全部配置完成后，把青龙任务命令改成：
+
+```text
+task ywsabc_sf-balance-checker/sf_balance_daily.py
+```
+
+也就是去掉最后面的 `--check-web`。正式模式会保存本地历史，并新增或更新当天的飞书记录。
+
+## 备用方案：桌面登录助手
+
+仓库里的 `sf_ql_sync.py` 也是 Cookie 同步工具，但更推荐使用浏览器扩展。
+
+它适合不能安装扩展的情况。它不会替代青龙余额任务，只负责把 Cookie 同步到 `CF_COOKIE`。
+
+安装依赖：
+
+```bash
+python -m pip install -r requirements-sync.txt
+```
+
+Windows 可以双击：
+
+```text
+run_cookie_sync.bat
+```
+
+其他系统运行：
+
+```bash
+python sf_ql_sync.py
+```
+
+程序会依次询问青龙地址、Client ID 和 Client Secret。Secret 输入时不会显示在屏幕上，也不会写入本地文件。
+
+## 常见问题
+
+### 1. 日志提示 `CF_COOKIE 环境变量未设置`
+
+先检查：
+
+```text
+青龙面板 → 环境变量 → CF_COOKIE
+```
+
+确认变量存在并且已启用。
+
+任务命令必须以 `task` 开头，例如：
+
+```text
+task ywsabc_sf-balance-checker/sf_balance_daily.py --check-web
+```
+
+不要改成直接运行 `python3`。
+
+### 2. 扩展提示无法连接青龙
+
+先在同一个浏览器里直接打开你填写的青龙地址。
+
+如果浏览器自己都打不开，扩展也无法访问。检查青龙 IP、端口、防火墙和反向代理。
+
+注意：青龙安装在另一台设备时，`localhost` 和 `127.0.0.1` 通常指的是当前电脑，不是青龙设备。
+
+### 3. 微信登录二维码在自动窗口里不显示
+
+不要使用自动登录窗口。直接在平时使用的 Edge 或 Chrome 标签页登录 SiliconFlow，然后使用本教程的浏览器扩展同步 Cookie。
+
+### 4. 日志提示 Cookie 失效或跳转登录
+
+回到浏览器重新登录 SiliconFlow，再用扩展同步一次 `CF_COOKIE`。
+
+### 5. 日志返回 400 或无法读取余额
+
+按顺序处理：
+
+1. 在浏览器确认余额充值页可以正常打开。
+2. 用扩展重新同步 Cookie。
+3. 在青龙订阅管理中重新运行仓库订阅，拉取最新版。
+4. 再运行余额检查任务。
+
+### 6. 拉库后提示找不到脚本
+
+先打开青龙“脚本管理”，确认是否有目录：
+
+```text
+ywsabc_sf-balance-checker
+```
+
+然后确认任务命令包含这个目录名称。
+
+### 7. 为什么日志里不是充值余额和赠送余额
+
+SiliconFlow 当前余额充值页只显示“余额”和“剩余可透支额度”。旧版的充值余额、赠送余额或 `totalBalance` 不是当前页面显示的真实余额，所以本项目不再使用它们。
+
+## 文件说明
+
+| 文件或目录 | 用途 |
+|---|---|
+| `sf_balance_daily.py` | 青龙真正执行的网页余额脚本 |
+| `feishu_push.py` | 可选的飞书多维表格写入功能 |
+| `browser-extension/` | 浏览器扩展源码 |
+| `release/` | 可以直接安装的扩展 ZIP |
+| `sf_ql_sync.py` | 备用桌面 Cookie 同步工具 |
+| `requirements.txt` | 青龙余额脚本依赖 |
+| `requirements-sync.txt` | 备用桌面同步工具依赖 |
 
 ## 安全说明
 
-- 所有密钥通过环境变量传入，代码中零硬编码
-- `.gitignore` 已排除 `.env`、`cookies.txt` 和余额历史文件
-- 解析失败时不会将登录后的 HTML 内容写入青龙日志
+- 仓库不包含任何真实 Cookie、Client ID、Client Secret、飞书密钥或个人网络地址。
+- Cookie 和密钥不会写入 GitHub。
+- 扩展只固定访问 SiliconFlow 域名；同步时仅申请你填写的青龙地址权限。
+- Client Secret 只保存在当前浏览器会话中，关闭浏览器后会清除。
+- `.gitignore` 已排除 `.env`、Cookie 文件、私钥和余额历史文件。
+- 解析失败时不会把登录后的完整网页内容打印到青龙日志。
+
+## 最常用的三条命令
+
+青龙拉库：
+
+```bash
+ql repo https://github.com/ywsabc/sf-balance-checker.git "sf_balance_daily" "" "feishu_push" "" "py"
+```
+
+只检查网页余额：
+
+```bash
+task ywsabc_sf-balance-checker/sf_balance_daily.py --check-web
+```
+
+正式写入历史和飞书：
+
+```bash
+task ywsabc_sf-balance-checker/sf_balance_daily.py
+```
