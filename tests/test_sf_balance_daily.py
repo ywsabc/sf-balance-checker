@@ -1,6 +1,7 @@
 import contextlib
 import io
 import os
+from pathlib import Path
 import unittest
 from unittest.mock import Mock, patch
 
@@ -118,6 +119,13 @@ class HistoryTests(unittest.TestCase):
 
 
 class CookieTests(unittest.TestCase):
+    def test_qinglong_metadata_auto_creates_daily_task(self):
+        source = (
+            Path(__file__).resolve().parents[1] / "sf_balance_daily.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn("# cron: 0 8 * * *", source)
+        self.assertIn("# name: 硅基流动余额日报", source)
+
     def test_parses_plain_cookie_header(self):
         jar = _parse_cookie_jar("session=abc; user=123")
         self.assertEqual(jar.get("session", domain=".siliconflow.cn"), "abc")
@@ -214,6 +222,96 @@ class CookieTests(unittest.TestCase):
 
         mock_load_config.assert_not_called()
         mock_update_history.assert_not_called()
+
+    @patch("sf_balance_daily.update_history")
+    @patch("sf_balance_daily.load_config")
+    @patch("sf_balance_daily.fetch_web_balance")
+    @patch("sf_balance_daily.get_cookie")
+    @patch("sys.argv", ["sf_balance_daily.py"])
+    def test_auto_task_without_feishu_uses_web_check_mode(
+        self,
+        mock_get_cookie,
+        mock_fetch_web_balance,
+        mock_load_config,
+        mock_update_history,
+    ):
+        mock_load_config.return_value = {
+            "app_id": "",
+            "app_secret": "",
+            "app_token": "",
+            "table_id": "",
+        }
+        mock_get_cookie.return_value = _parse_cookie_jar("session=abc")
+        mock_fetch_web_balance.return_value = {
+            "balance": 1.0,
+            "remainingCreditLine": 0.0,
+        }
+
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            main()
+
+        self.assertIn("未配置飞书，自动仅检查网页余额", output.getvalue())
+        mock_load_config.assert_called_once_with()
+        mock_update_history.assert_not_called()
+
+    @patch("sf_balance_daily.write_to_bitable")
+    @patch("sf_balance_daily.update_history")
+    @patch("sf_balance_daily.load_config")
+    @patch("sf_balance_daily.fetch_web_balance")
+    @patch("sf_balance_daily.get_cookie")
+    @patch("sys.argv", ["sf_balance_daily.py"])
+    def test_auto_task_with_feishu_writes_record(
+        self,
+        mock_get_cookie,
+        mock_fetch_web_balance,
+        mock_load_config,
+        mock_update_history,
+        mock_write_to_bitable,
+    ):
+        mock_load_config.return_value = {
+            "app_id": "app-id",
+            "app_secret": "app-secret",
+            "app_token": "app-token",
+            "table_id": "table-id",
+        }
+        mock_get_cookie.return_value = _parse_cookie_jar("session=abc")
+        mock_fetch_web_balance.return_value = {
+            "balance": 1.0,
+            "remainingCreditLine": 0.0,
+        }
+        mock_update_history.return_value = (
+            {"2026-07-23": {"balance": 1.0}},
+            "2026-07-23",
+        )
+        mock_write_to_bitable.return_value = {"_operation": "created"}
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            main()
+
+        mock_update_history.assert_called_once()
+        mock_write_to_bitable.assert_called_once()
+
+    @patch("sf_balance_daily.fetch_web_balance")
+    @patch("sf_balance_daily.get_cookie")
+    @patch("sf_balance_daily.load_config")
+    @patch("sys.argv", ["sf_balance_daily.py"])
+    def test_auto_task_rejects_partial_feishu_config(
+        self, mock_load_config, mock_get_cookie, mock_fetch_web_balance
+    ):
+        mock_load_config.return_value = {
+            "app_id": "app-id",
+            "app_secret": "",
+            "app_token": "",
+            "table_id": "",
+        }
+        mock_get_cookie.return_value = _parse_cookie_jar("session=abc")
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                main()
+
+        mock_fetch_web_balance.assert_not_called()
 
 
 if __name__ == "__main__":

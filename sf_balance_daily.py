@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+# cron: 0 8 * * *
+# name: 硅基流动余额日报
 """
 硅基流动余额日报 - 青龙定时脚本
 
@@ -263,18 +265,25 @@ def date_to_feishu_timestamp_ms(value):
 
 # ── 主流程 ──
 def main():
-    check_web_only = "--check-web" in sys.argv
+    explicit_check_web = "--check-web" in sys.argv
+    configured_feishu = {} if explicit_check_web else load_config()
+    has_any_feishu_config = any(configured_feishu.values())
+    check_web_only = explicit_check_web or not has_any_feishu_config
+    feishu_cfg = {} if check_web_only else configured_feishu
+
     print("=" * 45)
     print("  硅基流动余额日报")
     if check_web_only:
-        print("  模式: 仅检查网页抓取，不写入历史和飞书")
+        if explicit_check_web:
+            print("  模式: 仅检查网页抓取，不写入历史和飞书")
+        else:
+            print("  模式: 未配置飞书，自动仅检查网页余额")
     print("=" * 45)
     print()
 
     # 1. 读取环境变量
     print("[1/5] 读取环境变量...")
     cookie = get_cookie()
-    feishu_cfg = {} if check_web_only else load_config()
     print(f"  Cookie: {'***已配置***' if cookie else '(空)'}")
     for k, v in feishu_cfg.items():
         print(f"  {k}: {'***已配置***' if v else '(空)'}")
