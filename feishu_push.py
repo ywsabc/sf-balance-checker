@@ -14,8 +14,17 @@
 
 import os
 import re
+import time
 
 import requests
+
+
+REQUEST_TIMEOUT = (10, 30)
+MAX_RETRIES = 3
+MAX_ATTEMPTS = MAX_RETRIES + 1
+CREATE_RECOVERY_CHECKS = 3
+RETRY_BACKOFF_SECONDS = 2
+RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
 
 
 def _response_json(resp, action):
@@ -30,12 +39,41 @@ def _response_json(resp, action):
         raise RuntimeError(f"{action}失败: 飞书返回了非 JSON 响应") from e
 
 
+def _request_with_retry(request_func, action, **kwargs):
+    """重试不会造成重复数据的请求，例如获取 Token、查询和更新。"""
+    kwargs.setdefault("timeout", REQUEST_TIMEOUT)
+    last_error = None
+
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        try:
+            resp = request_func(**kwargs)
+            status_code = getattr(resp, "status_code", None)
+            if status_code not in RETRYABLE_STATUS_CODES:
+                return resp
+            last_error = RuntimeError(f"HTTP {status_code}")
+        except requests.RequestException as e:
+            last_error = e
+
+        if attempt < MAX_ATTEMPTS:
+            delay = RETRY_BACKOFF_SECONDS * attempt
+            print(
+                f"  {action}暂时失败，准备第 {attempt}/{MAX_RETRIES} 次重试，"
+                f"{delay} 秒后重试..."
+            )
+            time.sleep(delay)
+
+    raise RuntimeError(
+        f"{action}失败，已自动重试 {MAX_RETRIES} 次: {last_error}"
+    ) from last_error
+
+
 def _get_tenant_access_token(app_id, app_secret):
     """获取飞书 tenant_access_token"""
-    resp = requests.post(
-        "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
+    resp = _request_with_retry(
+        requests.post,
+        "获取 tenant_access_token",
+        url="https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
         json={"app_id": app_id, "app_secret": app_secret},
-        timeout=10,
     )
     data = _response_json(resp, "获取 tenant_access_token")
     if data.get("code") != 0:
@@ -60,7 +98,13 @@ def _find_record_id(token, app_token, table_id, record_date):
         "field_names": '["日期"]',
         "page_size": 2,
     }
-    resp = requests.get(url, headers=headers, params=params, timeout=10)
+    resp = _request_with_retry(
+        requests.get,
+        "查询多维表格记录",
+        url=url,
+        headers=headers,
+        params=params,
+    )
     data = _response_json(resp, "查询多维表格记录")
     if data.get("code") != 0:
         raise RuntimeError(f"查询多维表格记录失败: {data}")
@@ -71,6 +115,54 @@ def _find_record_id(token, app_token, table_id, record_date):
             f"日期 {record_date} 已存在多条记录，请先在飞书中清理重复项"
         )
     return items[0].get("record_id") if items else None
+
+
+def _update_record(url, headers, payload, record_id):
+    """更新已有记录；PUT 是幂等操作，可以安全重试。"""
+    resp = _request_with_retry(
+        requests.put,
+        "更新多维表格记录",
+        url=f"{url}/{record_id}",
+        headers=headers,
+        json=payload,
+    )
+    data = _response_json(resp, "更新多维表格记录")
+    if data.get("code") != 0:
+        raise RuntimeError(f"更新多维表格记录失败: {data}")
+    data["_operation"] = "updated"
+    return data
+
+
+def _recover_timed_out_create(
+    token, app_token, table_id, record_date, url, headers, payload, error
+):
+    """
+    新增请求超时后不直接再次 POST。
+
+    服务端可能已经写入成功，只是客户端没收到响应。先多次查询当天记录；
+    找到后改用幂等 PUT，避免同一天产生重复记录。
+    """
+    if not record_date:
+        raise RuntimeError(
+            "新增多维表格记录请求超时；没有日期字段，"
+            "为避免重复记录未自动再次新增"
+        ) from error
+
+    print("  新增记录请求结果未知，正在查询当天记录以避免重复写入...")
+    for attempt in range(1, CREATE_RECOVERY_CHECKS + 1):
+        delay = RETRY_BACKOFF_SECONDS * attempt
+        time.sleep(delay)
+        record_id = _find_record_id(
+            token, app_token, table_id, record_date
+        )
+        if record_id:
+            print("  已找到服务端写入的当天记录，改为更新该记录")
+            return _update_record(url, headers, payload, record_id)
+
+    raise RuntimeError(
+        "新增多维表格记录请求超时，且暂未查询到当天记录；"
+        "为避免重复数据未自动再次新增，请稍后重新运行任务"
+    ) from error
 
 
 def write_to_bitable(
@@ -95,20 +187,31 @@ def write_to_bitable(
         )
 
     if record_id:
-        resp = requests.put(
-            f"{url}/{record_id}", headers=headers, json=payload, timeout=10
-        )
-        action = "更新多维表格记录"
-        operation = "updated"
-    else:
-        resp = requests.post(url, headers=headers, json=payload, timeout=10)
-        action = "新增多维表格记录"
-        operation = "created"
+        return _update_record(url, headers, payload, record_id)
 
-    data = _response_json(resp, action)
+    try:
+        resp = requests.post(
+            url,
+            headers=headers,
+            json=payload,
+            timeout=REQUEST_TIMEOUT,
+        )
+    except requests.RequestException as e:
+        return _recover_timed_out_create(
+            token,
+            app_token,
+            table_id,
+            record_date,
+            url,
+            headers,
+            payload,
+            e,
+        )
+
+    data = _response_json(resp, "新增多维表格记录")
     if data.get("code") != 0:
-        raise RuntimeError(f"{action}失败: {data}")
-    data["_operation"] = operation
+        raise RuntimeError(f"新增多维表格记录失败: {data}")
+    data["_operation"] = "created"
     return data
 
 
